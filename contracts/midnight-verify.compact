@@ -1,0 +1,215 @@
+pragma language_version >= 0.23;
+
+import CompactStandardLibrary;
+
+// ──────────────────────────────────────────────────────────────────────────────
+// MidnightVerify
+// Privacy-preserving credential & skill verification platform.
+//
+// Actors
+//   • Authority  – the contract deployer; governs the set of authorized issuers.
+//   • Issuer     – an authorized institution (university, certifier, employer)
+//                  that issues digital credentials to holders.
+//   • Holder     – the owner of a credential; proves claims about it with ZK
+//                  proofs without revealing the underlying attributes.
+//   • Verifier   – an employer/organization that requests specific conditions
+//                  and reads the resulting verification records.
+//
+// Privacy model
+//   The ledger never stores a holder's raw attributes (title, specialization,
+//   GPA, skills). When a credential is issued, only a commitment of the
+//   attributes (persistentCommit(attributes, opening)) is published. To be
+//   verified, the holder runs a zero-knowledge circuit that recomputes the
+//   commitment in-circuit and checks the requested conditions. A successful
+//   proof publishes only the conditions that were checked and a boolean result
+//   – never the underlying attributes.
+//
+//   "Prove that you qualify — without revealing why."
+// ──────────────────────────────────────────────────────────────────────────────
+
+// ─── Public (on-chain) ledger state ──────────────────────────────────────────
+
+// Public key hash of the contract's governing authority. The authority
+// maintains the registry of authorized issuers.
+export ledger authority: Bytes<32>;
+
+// Registry of institutions authorized to issue credentials.
+export ledger issuers: Set<Bytes<32>>;
+
+// credentialId -> CredentialRecord. Holds only a commitment of the holder's
+// attributes, never the attributes themselves.
+export ledger credentials: Map<Bytes<32>, CredentialRecord>;
+
+// verificationId -> VerificationRecord. An audit trail of what was proven,
+// revealing only the requested conditions, not the underlying data.
+export ledger verifications: Map<Bytes<32>, VerificationRecord>;
+
+// Total number of credentials issued by this contract.
+export ledger issuanceCount: Counter;
+
+// ─── Data types ──────────────────────────────────────────────────────────────
+
+// On-chain record of an issued credential.
+export struct CredentialRecord {
+  issuer: Bytes<32>,          // hash of the issuing institution's key
+  holder: Bytes<32>,          // hash of the credential holder's key
+  category: Uint<16>,         // 0 = education, 1 = certification, 2 = skill, 3 = experience
+  commitment: Bytes<32>,      // persistentCommit(attributes, opening)
+  issuedAt: Uint<64>,         // unix seconds supplied by the caller at issuance
+  revoked: Boolean,
+}
+
+// A verification record. Only the conditions that were requested and the
+// boolean result are published – the holder's attributes stay private.
+export struct VerificationRecord {
+  credentialId: Bytes<32>,
+  verifier: Bytes<32>,        // hash of the requesting organization's key
+  requestedTitle: Uint<16>,   // minimum title code required (see CredentialAttributes.title)
+  requestedSpecialization: Uint<16>, // exact specialization required (0 = none)
+  minGpaScaled: Uint<16>,     // minimum GPA scaled by 10 (e.g. 7.5 → 75)
+  minSkill: Uint<16>,         // required skill code (0 = none)
+  result: Boolean,
+  verifiedAt: Uint<64>,       // unix seconds supplied by the caller at verification
+}
+
+// The holder's private credential attributes. These live only in the holder's
+// private state and are never published. In-circuit they are bound to the
+// on-chain commitment and used to evaluate the requested conditions.
+export struct CredentialAttributes {
+  title: Uint<16>,            // 0 = none, 1 = diploma, 2 = bachelor, 3 = master, 4 = phd
+  specialization: Uint<16>,   // 0 = none, 1 = blockchain, 2 = ai, 3 = cloud, 4 = finance ...
+  gpaScaled: Uint<16>,        // GPA scaled by 10 (e.g. 3.5 → 35, 7.5 → 75, 9.0 → 90)
+  skills: Vector<4, Uint<16>>,// skill codes, e.g. 1 = solidity, 2 = rust, 3 = typescript ...
+}
+
+// ─── Witnesses (private inputs supplied by the TypeScript driver) ────────────
+
+// Key hash of the party acting as issuer/authority.
+witness issuerKey(): Bytes<32>;
+// Key hash of the credential holder.
+witness holderKey(): Bytes<32>;
+// The holder's private attributes. Never revealed on-chain.
+witness attributes(): CredentialAttributes;
+// The commitment opening (randomness) used at issuance. Held only by the holder.
+witness opening(): Bytes<32>;
+
+// ─── Contract constructor ────────────────────────────────────────────────────
+
+// Called once at deployment with the authority's key hash.
+constructor(authorityKey: Bytes<32>) {
+  authority = disclose(authorityKey);
+}
+
+// ─── Helper circuits ─────────────────────────────────────────────────────────
+
+// Whether the required skill code is present in the holder's skill set.
+circuit containsSkill(skills: Vector<4, Uint<16>>, code: Uint<16>): Boolean {
+  return skills[0] == code || skills[1] == code || skills[2] == code || skills[3] == code;
+}
+
+// ─── Issuer registry (authority only) ────────────────────────────────────────
+
+// Registers an institution as an authorized credential issuer.
+export circuit registerIssuer(newIssuer: Bytes<32>): [] {
+  assert(authority == persistentHash<Bytes<32>>(issuerKey()), "Only the authority can manage issuers");
+  issuers.insert(disclose(newIssuer));
+}
+
+// Removes an institution from the authorized issuers registry.
+export circuit removeIssuer(issuer: Bytes<32>): [] {
+  assert(authority == persistentHash<Bytes<32>>(issuerKey()), "Only the authority can manage issuers");
+  issuers.remove(disclose(issuer));
+}
+
+// ─── Credential issuance ─────────────────────────────────────────────────────
+
+// Issues a credential to a holder. Only an authorized issuer can call this.
+// The holder's attributes are read from the private witnesses, committed, and
+// only the commitment is stored on-chain.
+export circuit issueCredential(id: Bytes<32>, category: Uint<16>, issuedAt: Uint<64>): [] {
+  assert(issuers.member(disclose(persistentHash<Bytes<32>>(issuerKey()))), "Issuer is not authorized");
+  assert(!credentials.member(disclose(id)), "Credential already exists");
+  const commitment = persistentCommit<CredentialAttributes>(attributes(), opening());
+  credentials.insert(disclose(id), CredentialRecord {
+    issuer: disclose(persistentHash<Bytes<32>>(issuerKey())),
+    holder: disclose(persistentHash<Bytes<32>>(holderKey())),
+    category: disclose(category),
+    commitment: commitment,
+    issuedAt: disclose(issuedAt),
+    revoked: false,
+  });
+  issuanceCount += 1;
+}
+
+// ─── Verification (zero-knowledge proof) ─────────────────────────────────────
+
+// Proves that a credential satisfies the requested conditions WITHOUT revealing
+// the underlying attributes. On success publishes a VerificationRecord that
+// contains only the requested conditions and the (always true) result.
+//
+//   requestedTitle         minimum title code (e.g. 2 → "has a Bachelor's degree")
+//   requestedSpecialization exact specialization code (0 = not required)
+//   minGpaScaled           minimum GPA*10 (e.g. 71 → "GPA above 7.0")
+//   minSkill               required skill code (0 = not required)
+//
+// Returns the boolean result; it is constrained to true when the record is
+// written, so a failed check produces no record.
+export circuit verifyCredential(
+  id: Bytes<32>,
+  verificationId: Bytes<32>,
+  verifier: Bytes<32>,
+  requestedTitle: Uint<16>,
+  requestedSpecialization: Uint<16>,
+  minGpaScaled: Uint<16>,
+  minSkill: Uint<16>,
+  verifiedAt: Uint<64>,
+): Boolean {
+  assert(credentials.member(disclose(id)), "Credential not found");
+  assert(!verifications.member(disclose(verificationId)), "Verification id already used");
+  const record = credentials.lookup(disclose(id));
+  assert(!record.revoked, "Credential has been revoked");
+  assert(record.holder == persistentHash<Bytes<32>>(holderKey()), "Only the holder can prove their credential");
+
+  // Bind the private attributes to the on-chain commitment. If the holder does
+  // not know the original attributes and opening, the recomputed commitment
+  // cannot match, and the proof fails.
+  const attrs = attributes();
+  assert(persistentCommit<CredentialAttributes>(attrs, opening()) == record.commitment,
+    "Attributes do not match the on-chain commitment");
+
+  const titleOk = attrs.title >= requestedTitle;
+  const specializationOk = requestedSpecialization == 0 || attrs.specialization == requestedSpecialization;
+  const gpaOk = attrs.gpaScaled >= minGpaScaled;
+  const skillOk = minSkill == 0 || containsSkill(attrs.skills, minSkill);
+  const result = titleOk && specializationOk && gpaOk && skillOk;
+  assert(result, "Credential does not satisfy the requested conditions");
+
+  verifications.insert(disclose(verificationId), VerificationRecord {
+    credentialId: disclose(id),
+    verifier: disclose(verifier),
+    requestedTitle: disclose(requestedTitle),
+    requestedSpecialization: disclose(requestedSpecialization),
+    minGpaScaled: disclose(minGpaScaled),
+    minSkill: disclose(minSkill),
+    result: disclose(result),
+    verifiedAt: disclose(verifiedAt),
+  });
+  return disclose(result);
+}
+
+// ─── Revocation ──────────────────────────────────────────────────────────────
+
+// Revokes a credential. Only the issuer that issued the credential can revoke it.
+export circuit revokeCredential(id: Bytes<32>): [] {
+  assert(credentials.member(disclose(id)), "Credential not found");
+  const record = credentials.lookup(disclose(id));
+  assert(record.issuer == persistentHash<Bytes<32>>(issuerKey()), "Only the issuing institution can revoke");
+  credentials.insert(disclose(id), CredentialRecord {
+    issuer: record.issuer,
+    holder: record.holder,
+    category: record.category,
+    commitment: record.commitment,
+    issuedAt: record.issuedAt,
+    revoked: true,
+  });
+}
